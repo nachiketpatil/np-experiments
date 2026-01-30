@@ -1,0 +1,124 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# --- CONFIG ---
+OUT_FILE="/Users/$USER/commit_by_me.md"
+MAX_DIFF_CHARS=120000   # prevent huge prompts
+MODEL="gpt-4.1-mini"    # pick whatever model you use in your account
+AUTO_COMMIT_LOG=false   # set to true if you want it to auto-commit commit_by_me.md
+# --------------
+
+# --- API KEY FROM FILE ---
+OPENAI_KEY_FILE="/Users/$USER/.config/openai/api_key"
+
+if [[ ! -f "$OPENAI_KEY_FILE" ]]; then
+  echo "OpenAI API key file not found: $OPENAI_KEY_FILE" >&2
+  exit 0
+fi
+
+OPENAI_API_KEY="$(tr -d ' \n\r' < "$OPENAI_KEY_FILE")"
+
+if [[ -z "$OPENAI_API_KEY" ]]; then
+  echo "OpenAI API key file is empty" >&2
+  exit 0
+fi
+# ------------------------
+
+# Identify current commit
+COMMIT_SHA="$(git rev-parse HEAD)"
+AUTHOR_EMAIL="$(git show -s --format='%ae' "$COMMIT_SHA")"
+MY_EMAIL="$(git config user.email || true)"
+
+# If git user.email isn't set, fall back to "always run"
+if [[ -n "$MY_EMAIL" && "$AUTHOR_EMAIL" != "$MY_EMAIL" ]]; then
+  exit 0
+fi
+
+# Gather metadata
+SUBJECT="$(git show -s --format='%s' "$COMMIT_SHA")"
+DATE="$(git show -s --format='%ad' --date=iso-strict "$COMMIT_SHA")"
+BRANCH="$(git rev-parse --abbrev-ref HEAD)"
+STATS="$(git show --stat --format='' "$COMMIT_SHA")"
+
+# Get diff (excluding binaries)
+DIFF="$(git show --format='' --no-color --no-ext-diff "$COMMIT_SHA" || true)"
+
+# Truncate diff if too large
+if (( ${#DIFF} > MAX_DIFF_CHARS )); then
+  DIFF="${DIFF:0:MAX_DIFF_CHARS}\n\n[TRUNCATED: diff exceeded limit]"
+fi
+
+PROMPT=$(
+cat <<'EOF'
+You are a meticulous engineering changelog assistant.
+Write a concise but useful Markdown entry for a personal file named commit_by_me.md.
+
+Rules:
+- Output ONLY the Markdown entry (no backticks fences).
+- Start with a heading like: "## <short title>"
+- Include: date, commit sha short, branch, high-level summary bullets, notable files, and any risks/notes.
+- Prefer concrete descriptions (what changed + why it matters).
+- If the diff suggests tests were added/updated or should be, mention it.
+- If secrets/credentials appear, WARN loudly (but do not reproduce them).
+
+EOF
+)
+
+# Build the input payload for the Responses API
+INPUT=$(cat <<EOF
+${PROMPT}
+Commit:
+- Subject: ${SUBJECT}
+- Date: ${DATE}
+- Branch: ${BRANCH}
+- SHA: ${COMMIT_SHA}
+- Author email: ${AUTHOR_EMAIL}
+
+Stats:
+${STATS}
+
+Diff:
+${DIFF}
+EOF
+)
+
+# Call OpenAI Responses API
+RESP="$(curl -sS https://api.openai.com/v1/responses \
+  -H "Authorization: Bearer ${OPENAI_API_KEY}" \
+  -H "Content-Type: application/json" \
+  -d "$(jq -n \
+    --arg model "$MODEL" \
+    --arg input "$INPUT" \
+    '{
+      model: $model,
+      input: $input
+    }'
+  )"
+)"
+
+# Extract text output (best-effort)
+ENTRY="$(echo "$RESP" | jq -r '
+  if .output then
+    ([.output[]?.content[]? | select(.type=="output_text") | .text] | join("\n"))
+  else
+    empty
+  end
+')"
+
+if [[ -z "${ENTRY}" || "${ENTRY}" == "null" ]]; then
+  exit 0
+fi
+
+# Append to markdown file
+{
+  echo ""
+  echo "<!-- ${COMMIT_SHA} -->"
+  echo "${ENTRY}"
+  echo ""
+} >> "${OUT_FILE}"
+
+# Optionally auto-commit the log file (so it’s tracked in git)
+if [[ "$AUTO_COMMIT_LOG" == "true" ]]; then
+  git add "${OUT_FILE}"
+  git commit -m "chore: update commit_by_me.md" --no-verify >/dev/null 2>&1 || true
+fi
